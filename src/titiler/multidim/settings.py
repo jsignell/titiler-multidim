@@ -15,7 +15,7 @@ class ApiSettings(BaseSettings):
 
     name: str = "titiler-multidim"
     cors_origins: str = "*"
-    cors_allow_methods: str = "GET"
+    cors_allow_methods: str = "GET,POST"
     cachecontrol: str = "public, max-age=3600"
     root_path: str = ""
     debug: bool = False
@@ -25,6 +25,21 @@ class ApiSettings(BaseSettings):
     # comma-separated directory prefixes datasets may be opened from; empty =
     # any. Matching rules live in factory.DatasetPathParams
     allowed_url_prefixes: Annotated[list[str], NoDecode] = []
+
+    # Zonal time series budgets (/timeseries/statistics and /openeo/result).
+    # Estimated decompressed bytes of storage chunks one request may read;
+    # checked against the read plan before any data is read. Tune from
+    # benchmarks against real stores: the default is sized for the 30 s
+    # Lambda timeout.
+    timeseries_max_read_bytes: int = 1024**3
+    # Largest (time, y, x) float64 block held in memory at once. Peak memory
+    # is a small multiple of this (temporaries during reduction).
+    timeseries_max_block_bytes: int = 256 * 1024**2
+    timeseries_max_time_steps: int = 100_000
+    timeseries_max_features: int = 20
+    # Stop between blocks after this many seconds, returning 504 with a
+    # message, before Lambda/API Gateway kill the request. 0 disables.
+    timeseries_deadline_seconds: float = 25.0
 
     model_config = SettingsConfigDict(
         env_prefix="TITILER_MULTIDIM_", env_file=".env", extra="ignore"
