@@ -24,10 +24,12 @@ the dataset's time coordinate:
 """
 
 import logging
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Annotated, Any, List, Optional, Tuple, Union
+from typing import Annotated, Any, Dict, List, Optional, Tuple, Union
 
 import cftime
 import numpy as np
@@ -35,6 +37,10 @@ import pandas as pd
 import xarray as xr
 from fastapi import HTTPException, Query
 from isodate import ISO8601Error, parse_duration
+from rasterio.crs import CRS
+from rasterio.features import bounds as feature_bounds
+from rio_tiler.utils import get_array_statistics
+from rioxarray.exceptions import NoDataInBounds, OneDimensionalRaster
 from titiler.core.dependencies import (
     DefaultDependency,
 )
@@ -44,6 +50,11 @@ from titiler.multidim.settings import ApiSettings
 logger = logging.getLogger(__name__)
 
 settings = ApiSettings()
+
+# {temporal: {band: stats}}. Stats are passed through unvalidated because
+# BandStatistics would reject the null sent for the numeric fields of a step
+# with no valid pixels in the feature.
+TimeseriesStatistics = Dict[str, Dict[str, Dict[str, Any]]]
 
 
 class TemporalMode(str, Enum):
@@ -375,3 +386,138 @@ def resolve_timesteps(  # noqa: C901
         raise _too_many_steps(len(steps))
 
     return steps
+
+
+def clip_to_feature(
+    da: xr.DataArray, shape: Dict[str, Any], shape_crs: CRS
+) -> xr.DataArray:
+    """Clip a (time, y, x) variable to a feature's bounds, oriented north-up.
+
+    Stays lazy: rioxarray's clip_box is an ``isel``.
+
+    Raises:
+        HTTPException: 400 if the feature does not intersect the dataset.
+    """
+    try:
+        aoi = da.rio.clip_box(*feature_bounds(shape), crs=shape_crs, auto_expand=True)
+    except (NoDataInBounds, OneDimensionalRaster) as e:
+        raise HTTPException(
+            status_code=400, detail="The GeoJSON feature does not intersect the dataset"
+        ) from e
+
+    # recalc: rioxarray can carry a cached GeoTransform that no longer
+    # matches the coordinates after an isel
+    transform = aoi.rio.transform(recalc=True)
+    if transform.e > 0:
+        aoi = aoi.isel({aoi.rio.y_dim: slice(None, None, -1)})
+    if transform.a < 0:
+        aoi = aoi.isel({aoi.rio.x_dim: slice(None, None, -1)})
+    return aoi.rio.write_transform(aoi.rio.transform(recalc=True))
+
+
+def _as_indexer(indices: Sequence[int]) -> Union[slice, List[int]]:
+    """Use a slice for contiguous indices, which every backend reads best."""
+    if list(indices) == list(range(indices[0], indices[-1] + 1)):
+        return slice(indices[0], indices[-1] + 1)
+    return list(indices)
+
+
+def compute_timeseries_statistics(  # noqa: C901
+    aoi: xr.DataArray,
+    steps: Sequence[TimeStep],
+    coverage: np.ndarray,
+    outside: Optional[np.ndarray] = None,
+    nodata: Optional[float] = None,
+    description: Optional[str] = None,
+    batch_bytes: int = settings.timeseries_read_batch_bytes,
+    stats_options: Optional[Dict[str, Any]] = None,
+    hist_options: Optional[Dict[str, Any]] = None,
+) -> TimeseriesStatistics:
+    """Compute the statistics of every step for the pixels a feature covers.
+
+    Each time slice a step needs is read once, in batches of contiguous
+    slices of at most ``batch_bytes``, and dropped once no remaining step
+    needs it. A step of several slices is summarized from their per-pixel
+    mean. Pixels outside the feature, NaN, or equal to
+    ``nodata`` are masked; the others are weighted by their coverage.
+
+    Args:
+        aoi: (time, y, x) DataArray, north-up, matching ``coverage``.
+        steps: The points/intervals to summarize.
+        coverage: (y, x) fraction of each pixel covered by the feature.
+        outside: (y, x) True for pixels outside the feature. Defaults to
+            the pixels with zero coverage.
+        nodata: Value to mask, in addition to NaN.
+        description: Band description reported in the statistics.
+        batch_bytes: Bytes of time slices to read per storage read.
+        stats_options: ``get_array_statistics`` options (categorical, ...).
+        hist_options: ``numpy.histogram`` options (bins, range).
+    """
+    time_dim = aoi.dims[0]
+    if outside is None:
+        outside = coverage == 0
+    is_float = aoi.dtype.kind == "f"
+    check_nodata = nodata is not None and not np.isnan(nodata)
+    if check_nodata:
+        # compare in the data's dtype: float32 data never equals a float64
+        # nodata such as 0.1
+        nodata_value = np.asarray(nodata).astype(aoi.dtype)
+
+    refs = Counter(i for step in steps for i in step.indices)
+    needed = sorted(refs)
+    slice_bytes = max(1, int(np.prod(aoi.shape[1:])) * aoi.dtype.itemsize)
+    batch_size = max(1, batch_bytes // slice_bytes)
+
+    cache: Dict[int, np.ma.MaskedArray] = {}
+    pending = list(steps)
+    results: TimeseriesStatistics = {}
+
+    def summarize(step: TimeStep) -> None:
+        slices = [cache[i] for i in step.indices]
+        if len(slices) == 1:
+            data = slices[0]
+        else:
+            # per-pixel mean of the valid values; masked where none is valid
+            data = np.ma.stack(slices).astype("float64").mean(axis=0)
+        stats = get_array_statistics(
+            data[np.newaxis],
+            coverage=coverage,
+            **(stats_options or {}),
+            **(hist_options or {}),
+        )[0]
+        results[step.key] = {"b1": {**stats, "description": description or "b1"}}
+        for i in step.indices:
+            refs[i] -= 1
+            if not refs[i]:
+                del cache[i]
+
+    # batches follow time order, so within one batch the indices are contiguous
+    # whenever the steps are
+    batches: List[List[int]] = []
+    for i in needed:
+        if batches and len(batches[-1]) < batch_size:
+            batches[-1].append(i)
+        else:
+            batches.append([i])
+
+    for batch in batches:
+        block = aoi.isel({time_dim: _as_indexer(batch)}).values
+        mask = np.broadcast_to(outside, block.shape).copy()
+        if is_float:
+            mask |= ~np.isfinite(block)
+        if check_nodata:
+            mask |= block == nodata_value
+        masked = np.ma.MaskedArray(block, mask=mask)
+        for position, i in enumerate(batch):
+            cache[i] = masked[position]
+
+        waiting = []
+        for step in pending:
+            if all(i in cache for i in step.indices):
+                summarize(step)
+            else:
+                waiting.append(step)
+        pending = waiting
+
+    # steps are summarized in read order; report them in request order
+    return {step.key: results[step.key] for step in steps}

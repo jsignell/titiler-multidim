@@ -2,12 +2,16 @@
 
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 
 from titiler.multidim.timeseries import (
     TemporalMode,
     TimeseriesParams,
+    TimeStep,
+    compute_timeseries_statistics,
     generate_datetime_ranges,
     resolve_timesteps,
 )
@@ -84,3 +88,31 @@ def test_resolve_timesteps():
         ("2020-01-10T00:00:00/2020-01-10T12:00:00", (9,)),
     ]
     assert keys(temporal="2021-01-01/2021-02-01", step="P1D") == []
+
+
+def test_compute_timeseries_statistics_batches():
+    """Batched reads give the same statistics as one read."""
+    rng = np.random.default_rng(0)
+    da = xr.DataArray(
+        rng.random((6, 4, 5)).astype("float32"),
+        dims=("time", "y", "x"),
+        coords={
+            "time": pd.date_range("2020-01-01", periods=6),
+            "y": [3, 2, 1, 0],
+            "x": range(5),
+        },
+    )
+    coverage = np.ones((4, 5))
+    coverage[0, 0] = 0
+    steps = [
+        TimeStep("a", (0, 1, 2)),
+        TimeStep("b", (4,)),
+        TimeStep("c", (1, 5)),
+    ]
+    whole = compute_timeseries_statistics(da, steps, coverage)
+    one_slice = compute_timeseries_statistics(da, steps, coverage, batch_bytes=1)
+    assert whole == one_slice
+    assert list(whole) == ["a", "b", "c"]
+    assert whole["b"]["b1"]["mean"] == pytest.approx(
+        np.ma.masked_array(da.values[4], mask=coverage == 0).mean()
+    )
