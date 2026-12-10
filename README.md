@@ -94,6 +94,50 @@ curl -G "$API_URL/tiles/WebMercatorQuad/4/3/6.png" \
 `tilejson.json` forwards `where` into its tile template, so filtered
 TileJSON URLs work in map clients unchanged.
 
+## Area-based time series
+
+`POST /timeseries/statistics` returns statistics of the pixels inside a
+GeoJSON Feature for each point or interval along a dataset's time axis. It
+follows the [titiler-cmr timeseries
+API](https://developmentseed.org/titiler-cmr/latest/examples/time_series_example/)
+but reads the data in one pass rather than sending a sub-request per step.
+The response is the Feature with `properties.statistics` set to
+`{temporal: {"b1": stats}}`. Each step's stats match what `/statistics`
+returns for that time.
+
+- `temporal`: a date-time, an interval, or a comma-separated list of them.
+  `start/..` and `../end` run to the dataset's last or first time. If you
+  leave out `temporal`, the request uses every time in the dataset.
+- `step`: an ISO 8601 duration, for example `P1D` or `P1M`. Without a
+  step, you get one result per dataset time in the interval.
+- `temporal_mode` (applies only with `step`): `interval` (default) averages
+  every dataset time between steps, pixel by pixel, before computing
+  statistics. `point` uses the dataset time nearest to each step.
+
+Steps outside the dataset's time range, and intervals that contain no
+dataset time, are left out. Steps whose feature has no valid pixels are
+returned with `null` statistics. `GET /timeseries` lists the
+points/intervals that a query resolves to, with the dataset times each one
+reads. Both endpoints take one `url`. The variable must have a single
+non-spatial dimension, a decoded datetime (standard or cftime calendars), so
+use `sel` for any other dimension. `where`, `nodata`, `coord_crs`,
+`cover_scale`, and the usual statistics and histogram options apply.
+
+```bash
+curl -X POST "$API_URL/timeseries/statistics?url=...&variable=analysed_sst&temporal=2024-01-01/2024-12-31&step=P1M" \
+  -H "Content-Type: application/json" \
+  -d '{"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-80, 30], [-75, 30], [-75, 35], [-80, 35], [-80, 30]]]}}'
+```
+
+The time slices are read straight from storage in batches of contiguous
+times, with no dask, so a store chunked along time is not re-read for
+every step. Limits are set with `TITILER_MULTIDIM_TIMESERIES_MAX_STEPS`
+(default 1000 points/intervals), `TITILER_MULTIDIM_TIMESERIES_MAX_PIXELS`
+(default 5e8, the feature's pixels times the time slices read), and
+`TITILER_MULTIDIM_TIMESERIES_READ_BATCH_BYTES` (default 256 MiB per read).
+Browsers can only call this endpoint from another origin if
+`TITILER_MULTIDIM_CORS_ALLOW_METHODS` includes `POST`.
+
 ## Custom colormaps
 
 Besides rio-tiler's built-in colormaps, this service registers every
