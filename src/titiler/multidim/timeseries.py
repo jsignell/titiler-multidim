@@ -29,6 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
+from time import time
 from typing import Annotated, Any, Dict, List, Optional, Tuple, Union
 
 import cftime
@@ -36,18 +37,26 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 from attrs import define
-from fastapi import Depends, HTTPException, Query
+from fastapi import Body, Depends, HTTPException, Query
+from geojson_pydantic import Feature
+from geojson_pydantic.geometries import Geometry
 from isodate import ISO8601Error, parse_duration
 from pydantic import BaseModel
 from rasterio.crs import CRS
 from rasterio.features import bounds as feature_bounds
+from rasterio.features import rasterize
+from rasterio.warp import transform_geom
+from rio_tiler.constants import WGS84_CRS
+from rio_tiler.models import ImageData
 from rio_tiler.utils import get_array_statistics
 from rioxarray.exceptions import NoDataInBounds, OneDimensionalRaster
 from titiler.core.dependencies import (
+    CoordCRSParams,
+    CoverScaleParams,
     DefaultDependency,
 )
 from titiler.core.factory import BaseFactory, FactoryExtension
-from titiler.core.resources.responses import JSONResponse
+from titiler.core.resources.responses import GeoJSONResponse, JSONResponse
 
 from titiler.multidim.settings import ApiSettings
 
@@ -59,6 +68,17 @@ settings = ApiSettings()
 # BandStatistics would reject the null sent for the numeric fields of a step
 # with no valid pixels in the feature.
 TimeseriesStatistics = Dict[str, Dict[str, Dict[str, Any]]]
+
+
+class TimeseriesStatisticsInGeoJSON(BaseModel):
+    """Statistics model in geojson response."""
+
+    statistics: TimeseriesStatistics
+
+    model_config = {"extra": "allow"}
+
+
+TimeseriesStatisticsGeoJSON = Feature[Geometry, TimeseriesStatisticsInGeoJSON]
 
 
 class TimeseriesStep(BaseModel):
@@ -550,6 +570,7 @@ class TimeseriesExtension(FactoryExtension):
     def register(self, factory: BaseFactory) -> None:
         """Register timeseries endpoints to the XarrayMosaicTilerFactory"""
         self.register_steps(factory=factory)
+        self.register_statistics(factory=factory)
 
     def register_steps(self, factory: BaseFactory):
         """Register the endpoint listing a timeseries' points/intervals"""
@@ -581,3 +602,109 @@ class TimeseriesExtension(FactoryExtension):
                 {"temporal": s.key, "times": [times[i].isoformat() for i in s.indices]}
                 for s in steps
             ]
+
+    def register_statistics(self, factory: BaseFactory):
+        """Register timeseries statistics endpoint"""
+
+        @factory.router.post(
+            "/timeseries/statistics",
+            summary="Summary statistics for each point/interval along a timeseries",
+            response_model=TimeseriesStatisticsGeoJSON,
+            response_model_exclude_none=True,
+            response_class=GeoJSONResponse,
+            responses={
+                200: {
+                    "content": {"application/geo+json": {}},
+                    "description": "Return timeseries statistics for a geojson feature.",
+                }
+            },
+            tags=["Timeseries", "Statistics"],
+        )
+        def timeseries_geojson_statistics(
+            geojson: Annotated[
+                Feature,
+                Body(description="GeoJSON Feature.", embed=False),
+            ],
+            src_path=Depends(factory.path_dependency),
+            reader_params=Depends(factory.reader_dependency),
+            timeseries_params=Depends(TimeseriesParams),
+            coord_crs=Depends(CoordCRSParams),
+            dataset_params=Depends(factory.dataset_dependency),
+            cover_scale=Depends(CoverScaleParams),
+            stats_params=Depends(factory.stats_dependency),
+            histogram_params=Depends(factory.histogram_dependency),
+        ):
+            """For all points/intervals along a timeseries, calculate summary statistics
+            for the pixels that intersect a GeoJSON feature.
+            """
+            if geojson.geometry is None:
+                raise HTTPException(
+                    status_code=400, detail="The GeoJSON feature has no geometry"
+                )
+            start_time = time()
+            shape = geojson.model_dump(exclude_none=True)
+            shape_crs = coord_crs or WGS84_CRS
+
+            with _open_reader(factory, src_path, reader_params) as src:
+                da = src.input
+                _, times = get_time_index(da)
+                steps = resolve_timesteps(
+                    times, timeseries_params, max_steps=settings.timeseries_max_steps
+                )
+
+                nodata = getattr(dataset_params, "nodata", None)
+                if nodata is None:
+                    nodata = src.options.get("nodata", da.rio.nodata)
+
+                aoi = clip_to_feature(da, shape, shape_crs)
+                height, width = aoi.shape[1:]
+                pixels = height * width * sum(len(s.indices) for s in steps)
+                if pixels > settings.timeseries_max_pixels:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"This request would read {pixels:.0f} pixels, more than "
+                        f"the limit of {settings.timeseries_max_pixels:.0f}. Try again "
+                        "with a smaller feature or fewer time steps.",
+                    )
+
+                # an ImageData on the AOI's grid, to rasterize the feature's coverage
+                grid = ImageData(
+                    np.ma.zeros((1, height, width), dtype="uint8"),
+                    bounds=aoi.rio.bounds(),
+                    crs=aoi.rio.crs,
+                )
+                coverage = grid.get_coverage_array(
+                    shape, shape_crs=shape_crs, cover_scale=cover_scale or 10
+                )
+                # mask outside pixels as rio-tiler's feature() does, so the
+                # results match /statistics
+                geometry = shape["geometry"]
+                if shape_crs != grid.crs:
+                    geometry = transform_geom(shape_crs, grid.crs, geometry)
+                inside = rasterize(
+                    [(geometry, 1)],
+                    out_shape=(height, width),
+                    transform=grid.transform,
+                    all_touched=True,
+                    fill=0,
+                    dtype="uint8",
+                ).astype(bool)
+
+                logger.info(
+                    "Reading timeseries: steps=%d aoi=%dx%d", len(steps), width, height
+                )
+                statistics = compute_timeseries_statistics(
+                    aoi,
+                    steps,
+                    coverage,
+                    outside=~inside,
+                    nodata=nodata,
+                    description=src.variable,
+                    stats_options=stats_params.as_dict(),
+                    hist_options=histogram_params.as_dict(),
+                )
+
+            logger.info("Timeseries statistics total time: %.2fs", time() - start_time)
+            geojson.properties = geojson.properties or {}
+            geojson.properties["statistics"] = statistics
+            return geojson

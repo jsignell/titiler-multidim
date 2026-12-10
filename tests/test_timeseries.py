@@ -75,6 +75,16 @@ def noleap_nc(tmp_path):
     return str(path)
 
 
+def _stats(app, url, feature=BOX, **params):
+    response = app.post(
+        "/timeseries/statistics",
+        params={"url": url, "variable": "value", **params},
+        json=feature,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def test_generate_datetime_ranges():
     start, end = datetime(2020, 1, 1), datetime(2020, 1, 5)
     assert generate_datetime_ranges(start, end, "P2D") == [
@@ -148,32 +158,69 @@ def test_resolve_timesteps():
     assert keys(temporal="2021-01-01/2021-02-01", step="P1D") == []
 
 
-def test_compute_timeseries_statistics_batches():
-    """Batched reads give the same statistics as one read."""
-    rng = np.random.default_rng(0)
-    da = xr.DataArray(
-        rng.random((6, 4, 5)).astype("float32"),
-        dims=("time", "y", "x"),
-        coords={
-            "time": pd.date_range("2020-01-01", periods=6),
-            "y": [3, 2, 1, 0],
-            "x": range(5),
+def test_timeseries_statistics_native_steps(app, daily_nc):
+    body = _stats(app, daily_nc)
+    assert body["type"] == "Feature"
+    assert body["properties"]["name"] == "box"
+    stats = body["properties"]["statistics"]
+    assert list(stats) == [f"2020-01-{d:02d}T00:00:00" for d in range(1, 11)]
+    for day, (_, bands) in enumerate(stats.items()):
+        band = bands["b1"]
+        assert band["description"] == "value"
+        assert band["min"] == pytest.approx(day - 0.095, abs=1e-5)
+        assert band["max"] == pytest.approx(day + 0.095, abs=1e-5)
+    # the NaN band on day one is masked: 5 latitude rows of 20 pixels
+    assert stats["2020-01-01T00:00:00"]["b1"]["count"] == 400 - 100
+    assert stats["2020-01-02T00:00:00"]["b1"]["count"] == 400
+    assert stats["2020-01-02T00:00:00"]["b1"]["mean"] == pytest.approx(1.0, abs=1e-5)
+
+
+@pytest.mark.parametrize("feature", [BOX, TRIANGLE])
+def test_timeseries_statistics_match_statistics(app, daily_nc, feature):
+    """Each step equals the /statistics result for that time."""
+    stats = _stats(app, daily_nc, feature)["properties"]["statistics"]
+    for day in ("2020-01-01", "2020-01-06"):
+        expected = app.post(
+            "/statistics",
+            params={"url": daily_nc, "variable": "value", "sel": f"time={day}"},
+            json=feature,
+        ).json()["properties"]["statistics"]["b1"]
+        actual = stats[f"{day}T00:00:00"]["b1"]
+        for key in ("min", "max", "mean", "count", "std", "valid_pixels"):
+            assert actual[key] == pytest.approx(expected[key], rel=1e-5), key
+
+
+def test_timeseries_statistics_interval_mean(app, daily_nc):
+    stats = _stats(app, daily_nc, temporal="2020-01-02/2020-01-07", step="P3D")[
+        "properties"
+    ]["statistics"]
+    # per-pixel mean of days 1,2,3 then 4,5,6 (0-based)
+    assert {k: v["b1"]["mean"] for k, v in stats.items()} == {
+        "2020-01-02T00:00:00/2020-01-04T23:59:59": pytest.approx(2.0, abs=1e-5),
+        "2020-01-05T00:00:00/2020-01-07T00:00:00": pytest.approx(5.0, abs=1e-5),
+    }
+
+
+def test_timeseries_statistics_nodata(app, daily_nc):
+    """A nodata value masks pixels; a step with no valid pixels reports nulls."""
+    # the latitude -0.5 row on day one (a float32 value)
+    stats = _stats(app, daily_nc, temporal="2020-01-01", nodata=-0.005)
+    band = stats["properties"]["statistics"]["2020-01-01T00:00:00"]["b1"]
+    assert band["count"] == 400 - 100 - 20
+
+    hole = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[0, 1.2], [3, 1.2], [3, 3.8], [0, 3.8], [0, 1.2]]],
         },
-    )
-    coverage = np.ones((4, 5))
-    coverage[0, 0] = 0
-    steps = [
-        TimeStep("a", (0, 1, 2)),
-        TimeStep("b", (4,)),
-        TimeStep("c", (1, 5)),
-    ]
-    whole = compute_timeseries_statistics(da, steps, coverage)
-    one_slice = compute_timeseries_statistics(da, steps, coverage, batch_bytes=1)
-    assert whole == one_slice
-    assert list(whole) == ["a", "b", "c"]
-    assert whole["b"]["b1"]["mean"] == pytest.approx(
-        np.ma.masked_array(da.values[4], mask=coverage == 0).mean()
-    )
+    }
+    stats = _stats(app, daily_nc, hole, temporal="2020-01-01,2020-01-02")
+    stats = stats["properties"]["statistics"]
+    assert stats["2020-01-01T00:00:00"]["b1"]["count"] == 0
+    assert stats["2020-01-01T00:00:00"]["b1"]["mean"] is None
+    assert stats["2020-01-02T00:00:00"]["b1"]["count"] > 0
 
 
 def test_timeseries_steps(app, daily_nc):
@@ -220,6 +267,105 @@ def test_timeseries_steps_cftime(app, noleap_nc):
         "2001-03-01T00:00:00",
         "2001-03-02T00:00:00",
     ]
+
+
+def test_timeseries_statistics_cftime(app, noleap_nc):
+    stats = _stats(app, noleap_nc, temporal="2001-02-27/..", step="P5D")
+    assert {
+        k: v["b1"]["mean"] for k, v in stats["properties"]["statistics"].items()
+    } == {
+        "2001-02-27T00:00:00/2001-03-03T23:59:59": pytest.approx(5.0, abs=1e-5),
+        "2001-03-04T00:00:00/2001-03-05T00:00:00": pytest.approx(8.5, abs=1e-5),
+    }
+
+
+def test_compute_timeseries_statistics_batches():
+    """Batched reads give the same statistics as one read."""
+    rng = np.random.default_rng(0)
+    da = xr.DataArray(
+        rng.random((6, 4, 5)).astype("float32"),
+        dims=("time", "y", "x"),
+        coords={
+            "time": pd.date_range("2020-01-01", periods=6),
+            "y": [3, 2, 1, 0],
+            "x": range(5),
+        },
+    )
+    coverage = np.ones((4, 5))
+    coverage[0, 0] = 0
+    steps = [
+        TimeStep("a", (0, 1, 2)),
+        TimeStep("b", (4,)),
+        TimeStep("c", (1, 5)),
+    ]
+    whole = compute_timeseries_statistics(da, steps, coverage)
+    one_slice = compute_timeseries_statistics(da, steps, coverage, batch_bytes=1)
+    assert whole == one_slice
+    assert list(whole) == ["a", "b", "c"]
+    assert whole["b"]["b1"]["mean"] == pytest.approx(
+        np.ma.masked_array(da.values[4], mask=coverage == 0).mean()
+    )
+
+
+def test_timeseries_limits(app, daily_nc, monkeypatch):
+    import titiler.multidim.timeseries as timeseries
+
+    monkeypatch.setattr(timeseries.settings, "timeseries_max_steps", 3)
+    response = app.post(
+        "/timeseries/statistics",
+        params={"url": daily_nc, "variable": "value"},
+        json=BOX,
+    )
+    assert response.status_code == 400
+    assert "maximum number" in response.json()["detail"]
+
+    monkeypatch.setattr(timeseries.settings, "timeseries_max_steps", 1000)
+    monkeypatch.setattr(timeseries.settings, "timeseries_max_pixels", 1000)
+    response = app.post(
+        "/timeseries/statistics",
+        params={"url": daily_nc, "variable": "value"},
+        json=BOX,
+    )
+    assert response.status_code == 400
+    assert "4000 pixels" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "params,feature,detail",
+    [
+        ({"sel": "time=2020-01-01"}, BOX, "non-spatial (time) dimension"),
+        ({"temporal": "not-a-date"}, BOX, "invalid temporal input"),
+        ({"temporal": "2020-01-05/2020-01-01"}, BOX, "starts after it ends"),
+        ({"temporal": "2020-01-01/..", "step": "P0D"}, BOX, "positive duration"),
+        (
+            {},
+            {
+                "type": "Feature",
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [500, 500]},
+            },
+            "does not intersect",
+        ),
+    ],
+)
+def test_timeseries_statistics_errors(app, daily_nc, params, feature, detail):
+    response = app.post(
+        "/timeseries/statistics",
+        params={"url": daily_nc, "variable": "value", **params},
+        json=feature,
+    )
+    assert response.status_code == 400
+    assert detail in response.json()["detail"]
+
+
+def test_timeseries_single_url_only(app, daily_nc):
+    response = app.post(
+        "/timeseries/statistics",
+        params=[("url", daily_nc), ("url", daily_nc), ("variable", "value")],
+        json=BOX,
+    )
+    assert response.status_code == 400
+    assert "exactly one url" in response.json()["detail"]
 
 
 def test_timeseries_non_datetime_time(app):
