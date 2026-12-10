@@ -46,6 +46,7 @@ dependencies = [
     "xarray>=2025.10.1",
     "zarr>=3.2.0",
     "gribberish[zarr]>=1.7.0",
+    "isodate>=0.7",
 ]
 
 [project.optional-dependencies]
