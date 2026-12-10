@@ -16,6 +16,64 @@ from titiler.multidim.timeseries import (
     resolve_timesteps,
 )
 
+BOX = {
+    "type": "Feature",
+    "properties": {"name": "box"},
+    "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[-10, -10], [10, -10], [10, 10], [-10, 10], [-10, -10]]],
+    },
+}
+TRIANGLE = {
+    "type": "Feature",
+    "properties": {},
+    "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[-20, -15], [25, -15], [0, 30], [-20, -15]]],
+    },
+}
+
+
+def _dataset(times, calendar=None):
+    """1-degree global grid, latitude ascending; value = day number + lat/100."""
+    lat = np.arange(-89.5, 90, 1.0)
+    lon = np.arange(-179.5, 180, 1.0)
+    data = (
+        np.arange(len(times), dtype="float32")[:, None, None]
+        + (lat / 100).astype("float32")[None, :, None]
+        + np.zeros((1, 1, lon.size), dtype="float32")
+    )
+    # a hole of missing data on the first day
+    data[0, (lat > 0) & (lat < 5), :] = np.nan
+    ds = xr.Dataset(
+        {"value": (("time", "lat", "lon"), data)},
+        coords={"time": times, "lat": lat, "lon": lon},
+    )
+    if calendar:
+        ds.time.encoding.update(
+            {"calendar": calendar, "units": "days since 2000-01-01"}
+        )
+    return ds
+
+
+@pytest.fixture
+def daily_nc(tmp_path):
+    """Ten daily steps starting 2020-01-01."""
+    path = tmp_path / "daily.nc"
+    _dataset(pd.date_range("2020-01-01", periods=10, freq="D")).to_netcdf(path)
+    return str(path)
+
+
+@pytest.fixture
+def noleap_nc(tmp_path):
+    """Ten daily steps on a noleap calendar, across the end of February."""
+    path = tmp_path / "noleap.nc"
+    times = xr.date_range(
+        "2001-02-24", periods=10, freq="D", calendar="noleap", use_cftime=True
+    )
+    _dataset(times, calendar="noleap").to_netcdf(path)
+    return str(path)
+
 
 def test_generate_datetime_ranges():
     start, end = datetime(2020, 1, 1), datetime(2020, 1, 5)
@@ -116,3 +174,58 @@ def test_compute_timeseries_statistics_batches():
     assert whole["b"]["b1"]["mean"] == pytest.approx(
         np.ma.masked_array(da.values[4], mask=coverage == 0).mean()
     )
+
+
+def test_timeseries_steps(app, daily_nc):
+    response = app.get(
+        "/timeseries",
+        params={
+            "url": daily_nc,
+            "variable": "value",
+            "temporal": "2020-01-01/2020-01-05",
+            "step": "P2D",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == [
+        {
+            "temporal": "2020-01-01T00:00:00/2020-01-02T23:59:59",
+            "times": ["2020-01-01T00:00:00", "2020-01-02T00:00:00"],
+        },
+        {
+            "temporal": "2020-01-03T00:00:00/2020-01-05T00:00:00",
+            "times": [
+                "2020-01-03T00:00:00",
+                "2020-01-04T00:00:00",
+                "2020-01-05T00:00:00",
+            ],
+        },
+    ]
+
+
+def test_timeseries_steps_cftime(app, noleap_nc):
+    response = app.get(
+        "/timeseries",
+        params={
+            "url": noleap_nc,
+            "variable": "value",
+            "temporal": "2001-02-27/2001-03-02",
+        },
+    )
+    assert response.status_code == 200, response.text
+    # no February 29 in a noleap calendar
+    assert [s["temporal"] for s in response.json()] == [
+        "2001-02-27T00:00:00",
+        "2001-02-28T00:00:00",
+        "2001-03-01T00:00:00",
+        "2001-03-02T00:00:00",
+    ]
+
+
+def test_timeseries_non_datetime_time(app):
+    response = app.get(
+        "/timeseries",
+        params={"url": "tests/fixtures/zarr_store_v3.zarr", "variable": "CDD0"},
+    )
+    assert response.status_code == 400
+    assert "decoded datetime" in response.json()["detail"]

@@ -38,6 +38,7 @@ from titiler.multidim.extensions import open_metadata_dataset
 from titiler.multidim.factory import XarrayMosaicTilerFactory
 from titiler.multidim.reader import WhereConditionError
 from titiler.multidim.settings import ApiSettings
+from titiler.multidim.timeseries import TimeseriesExtension
 
 logging.getLogger("botocore.credentials").disabled = True
 logging.getLogger("botocore.utils").disabled = True
@@ -93,6 +94,7 @@ xarray_factory = XarrayMosaicTilerFactory(
     extensions=[
         DatasetMetadataExtension(dataset_opener=open_metadata_dataset),
         ValidateExtension(dataset_opener=open_metadata_dataset),
+        TimeseriesExtension(),
     ],
     templates=templates,
 )

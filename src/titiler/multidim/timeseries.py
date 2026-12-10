@@ -35,8 +35,10 @@ import cftime
 import numpy as np
 import pandas as pd
 import xarray as xr
-from fastapi import HTTPException, Query
+from attrs import define
+from fastapi import Depends, HTTPException, Query
 from isodate import ISO8601Error, parse_duration
+from pydantic import BaseModel
 from rasterio.crs import CRS
 from rasterio.features import bounds as feature_bounds
 from rio_tiler.utils import get_array_statistics
@@ -44,6 +46,8 @@ from rioxarray.exceptions import NoDataInBounds, OneDimensionalRaster
 from titiler.core.dependencies import (
     DefaultDependency,
 )
+from titiler.core.factory import BaseFactory, FactoryExtension
+from titiler.core.resources.responses import JSONResponse
 
 from titiler.multidim.settings import ApiSettings
 
@@ -55,6 +59,13 @@ settings = ApiSettings()
 # BandStatistics would reject the null sent for the numeric fields of a step
 # with no valid pixels in the feature.
 TimeseriesStatistics = Dict[str, Dict[str, Dict[str, Any]]]
+
+
+class TimeseriesStep(BaseModel):
+    """One point/interval of a timeseries and the dataset times it reads."""
+
+    temporal: str
+    times: List[str]
 
 
 class TemporalMode(str, Enum):
@@ -521,3 +532,52 @@ def compute_timeseries_statistics(  # noqa: C901
 
     # steps are summarized in read order; report them in request order
     return {step.key: results[step.key] for step in steps}
+
+
+def _open_reader(factory: BaseFactory, src_path: List[str], reader_params: Any):
+    """Open the single dataset of a timeseries request."""
+    if len(src_path) != 1:
+        raise HTTPException(
+            status_code=400, detail="timeseries endpoints accept exactly one url"
+        )
+    return factory.dataset_reader(src_path[0], **reader_params.as_dict())
+
+
+@define
+class TimeseriesExtension(FactoryExtension):
+    """Timeseries extension"""
+
+    def register(self, factory: BaseFactory) -> None:
+        """Register timeseries endpoints to the XarrayMosaicTilerFactory"""
+        self.register_steps(factory=factory)
+
+    def register_steps(self, factory: BaseFactory):
+        """Register the endpoint listing a timeseries' points/intervals"""
+
+        @factory.router.get(
+            "/timeseries",
+            response_model=List[TimeseriesStep],
+            response_class=JSONResponse,
+            responses={
+                200: {
+                    "description": "Return the points/intervals of a timeseries query "
+                    "and the dataset times each one reads"
+                }
+            },
+            tags=["Timeseries"],
+        )
+        def get_timeseries_steps(
+            src_path=Depends(factory.path_dependency),
+            reader_params=Depends(factory.reader_dependency),
+            timeseries_params=Depends(TimeseriesParams),
+        ):
+            """Get the points/intervals of a timeseries query."""
+            with _open_reader(factory, src_path, reader_params) as src:
+                _, times = get_time_index(src.input)
+                steps = resolve_timesteps(
+                    times, timeseries_params, max_steps=settings.timeseries_max_steps
+                )
+            return [
+                {"temporal": s.key, "times": [times[i].isoformat() for i in s.indices]}
+                for s in steps
+            ]
