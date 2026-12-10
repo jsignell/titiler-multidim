@@ -25,6 +25,12 @@ class ApiSettings(BaseSettings):
     # comma-separated directory prefixes datasets may be opened from; empty =
     # any. Matching rules live in factory.DatasetPathParams
     allowed_url_prefixes: Annotated[list[str], NoDecode] = []
+    # /timeseries limits: the most points/intervals one request may resolve
+    # to, the most pixels (AOI pixels x time slices) one request may read,
+    # and how many bytes of time slices are read from storage per batch
+    timeseries_max_steps: int = 1000
+    timeseries_max_pixels: float = 5e8
+    timeseries_read_batch_bytes: int = 256 * 1024 * 1024
 
     model_config = SettingsConfigDict(
         env_prefix="TITILER_MULTIDIM_", env_file=".env", extra="ignore"
